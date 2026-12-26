@@ -1,9 +1,23 @@
 {
   "name": "pins",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Pin assistant replies to a side pane so open questions don't get buried",
   "author": { "name": "binerbuddy" },
   "repository": "https://github.com/binerbuddy/claude-pins",
   "license": "MIT",
+  "userConfig": {
+    "todosDirectory": {
+      "type": "string",
+      "title": "To-do directory",
+      "description": "Sessions started in this directory get a to-do list in the Pins pane, and a tool for the agent to fill it. Empty: off everywhere.",
+      "default": ""
+    },
+    "todosTitle": {
+      "type": "string",
+      "title": "To-do heading",
+      "description": "The heading over the to-dos in the Pins pane.",
+      "default": "To-dos"
+    }
+  },
   "types": "./types/index.d.ts"
 }

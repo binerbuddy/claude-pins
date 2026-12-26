@@ -36,6 +36,40 @@ pane reopens while any pin is still open.
 In the fullscreen layout the pane docks beside the transcript from 110
 columns; on the main screen it opens above the prompt.
 
+## To-dos
+
+Off by default. In sessions started in one directory you choose, the agent gets
+a tool to put to-dos that need you at the top of the Pins pane, above the pins.
+
+- Each to-do has a title and, indented below it, details in Markdown. `copy`
+  over a code block copies it exactly.
+- `[ ]` marks a to-do done and collapses it under "Done (n)"; `[x]` reopens it.
+- Ticks reach the agent as a short note with your next prompt, once each. A tick
+  never starts a turn.
+- To-dos are kept across `/clear`, restarts, and new sessions in that directory.
+  `/pins clear` and `/pins clear all` leave them alone; the agent removes them.
+- Other sessions, subdirectories, and headless (`-p`) runs get no tool, section,
+  or note.
+
+Turn it on in `/config`, or in `~/.claude/settings.json`:
+
+```json
+{
+  "pluginConfigs": {
+    "pins@claude-pins": {
+      "options": { "todosDirectory": "~/work/helper", "todosTitle": "For you" }
+    }
+  }
+}
+```
+
+`todosTitle` is the heading; it defaults to "To-dos". The tool is
+`mcp__pins__todos`, if you want a permission rule for it. An added to-do opens
+the pane without taking the keyboard. As with any pane a plugin opens unasked,
+that needs 144 columns, or 110 once you have opened the pane yourself.
+
+There are no to-dos in Codex.
+
 ## Codex
 
 The same repo is a Codex plugin. Codex plugins can't draw panes, so it works

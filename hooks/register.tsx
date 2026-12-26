@@ -1,10 +1,24 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { Pin } from '../types'
+import type { Pin, Todo } from '../types'
+import {
+  TODO_SPEC,
+  giveBack,
+  isFromPerson,
+  isTodoSession,
+  loadTodos,
+  noteOf,
+  parts,
+  runTodoTool,
+  setDone,
+  storedTodos,
+  takeUntold,
+} from './todos'
 
 const PANE = 'pins'
 const pins = atom({ plugin: 'pins', key: 'pins' } as const, [] as Pin[])
+const todos = atom({ plugin: 'pins', key: 'todos' } as const, null as Todo[] | null)
 const isConfirmingClear = atom({ plugin: 'pins', key: 'isConfirmingClear' } as const, false)
 
 // Pins persist per session in $.store, so a restart or --resume brings them back.
@@ -128,7 +142,19 @@ async function gotoRow($: EngineInterface, msgId: string) {
   if (deny) await $.ui.toast(`Can't go to that reply: ${deny}`)
 }
 
-export const register: Register = on => {
+async function copy($: EngineInterface, text: string, surface: RenderSurface) {
+  const reason = await $.ui.copy({ text, surface }).then(
+    r => (r.isCopied ? undefined : 'the clipboard did not take it'),
+    (err: unknown) => String(err),
+  )
+  await $.ui.toast(reason ? `Can't copy: ${reason}` : 'Copied')
+}
+
+export const register: Register = (on, options) => {
+  const todosTitle = String(options.todosTitle ?? '').trim() || 'To-dos'
+  // Set at session.start. While false there is no to-do tool, section, or note.
+  let hasTodos = false
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pin',
@@ -147,7 +173,40 @@ export const register: Register = on => {
       if (saved.some(p => !p.isDone)) void openPane($)
     }
 
+    hasTodos = e.isInteractive && (await isTodoSession($, String(options.todosDirectory ?? '')))
+    if (hasTodos) {
+      await $.tool.register(TODO_SPEC)
+      const { after } = await loadTodos($)
+      if (after.some(t => !t.isDone)) void openPane($)
+    }
+
     return next(e)
+  })
+
+  on('tool.run', { tool: 'mcp__pins__todos' }, async ($, e) => {
+    if (!hasTodos) return { deny: 'To-dos are off in this session.' }
+    const { action, items } = e as { action?: unknown; items?: unknown }
+    const done = await runTodoTool($, { action, items })
+    if ('error' in done) return { deny: done.error }
+    // Never `focus`: the keys and any unsent draft stay with the prompt.
+    if (action === 'add') await openPane($).catch(() => undefined)
+    return { result: JSON.stringify(done) }
+  })
+
+  // Tells the model what was ticked, beside the person's next prompt.
+  on('prompt.submit', async ($, e, next) => {
+    if (!hasTodos || e.isMeta || !isFromPerson(e.origin)) return next(e)
+    const changed = await takeUntold($).catch(() => [])
+    if (changed.length === 0) return next(e)
+
+    let hasEntered = false
+    try {
+      const result = await next({ ...e, context: [...(e.context ?? []), noteOf(changed)] })
+      hasEntered = result.drop === undefined
+      return result
+    } finally {
+      if (!hasEntered) await giveBack($, changed)
+    }
   })
 
   on('command.run', { command: 'pin' }, async ($, e) => {
@@ -216,9 +275,9 @@ export const register: Register = on => {
     const isConfirming = await read($, isConfirmingClear)
 
     const GAP = 2
-    const table = (head: string[], rows: string[][]) => {
+    const table = (head: string[], rows: string[][], indent: number) => {
       // The border and padding take 4 columns.
-      const room = e.props.bodyColumns - 4 - GAP * (head.length - 1)
+      const room = e.props.bodyColumns - indent - 4 - GAP * (head.length - 1)
       const natural = head.map((h, j) => Math.max(1, ...[h, ...rows.map(r => r[j] ?? '')].map(shownLength)))
       const widths = fitWidths(natural, room)
       const rule = <Text dimColor>{'─'.repeat(widths.reduce((a, b) => a + b, 0) + GAP * (head.length - 1))}</Text>
@@ -239,11 +298,73 @@ export const register: Register = on => {
       )
     }
 
-    const body = (text: string) => (
+    const body = (text: string, indent = 0) => (
       <Box flexDirection="column">
-        {blocks(text).map(b => (b.kind === 'md' ? <Markdown text={b.text} /> : table(b.head, b.rows)))}
+        {blocks(text).map(b => (b.kind === 'md' ? <Markdown text={b.text} /> : table(b.head, b.rows, indent)))}
       </Box>
     )
+
+    const tick = (todo: Todo) => (
+      <Box flexDirection="row" gap={1}>
+        <Button
+          key={`todo:${todo.id}`}
+          plain
+          label={todo.isDone ? '[x]' : '[ ]'}
+          onPress={() => void setDone($, todo.id, !todo.isDone)}
+        />
+        <Text bold={!todo.isDone} dimColor={todo.isDone}>
+          {todo.title}
+        </Text>
+      </Box>
+    )
+
+    const INDENT = 4
+    const details = (todo: Todo) => (
+      <Box flexDirection="column" paddingLeft={INDENT}>
+        {parts(todo.details).map((part, i) =>
+          part.kind === 'text' ? (
+            body(part.text, INDENT)
+          ) : (
+            <Box flexDirection="column">
+              <Button
+                key={`copy:${todo.id}:${i}`}
+                plain
+                dimColor
+                label="copy"
+                onPress={press => void copy($, part.text, press.surface)}
+              />
+              <Text>{part.text}</Text>
+            </Box>
+          ),
+        )}
+      </Box>
+    )
+
+    const todoSection = (all: Todo[]) => {
+      const doneTodos = all.filter(t => t.isDone)
+      return (
+        <Box flexDirection="column" gap={1}>
+          <Text bold underline>
+            {todosTitle}
+          </Text>
+          {all
+            .filter(t => !t.isDone)
+            .map(t => (
+              <Box flexDirection="column">
+                {tick(t)}
+                {details(t)}
+              </Box>
+            ))}
+          {doneTodos.length > 0 && (
+            <Box flexDirection="column">
+              <Text dimColor>Done ({doneTodos.length})</Text>
+              {doneTodos.map(tick)}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+    const allTodos = hasTodos ? ((await read($, todos)) ?? (await storedTodos($))) : []
     const open = list.filter(p => !p.isDone)
     const done = list.filter(p => p.isDone)
 
@@ -279,6 +400,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={1}>
+        {allTodos.length > 0 && todoSection(allTodos)}
         {list.length === 0 && (
           <Text dimColor>Nothing pinned. Hover a reply and press 📌, or run /pin.</Text>
         )}
