@@ -20,12 +20,21 @@ import {
 const PANE = 'pins'
 const pins = atom({ plugin: 'pins', key: 'pins' } as const, [] as Pin[])
 const todos = atom({ plugin: 'pins', key: 'todos' } as const, null as Todo[] | null)
+// Counts what may change which replies the chat holds; read by the pane alone, to redraw it.
+const chatChanges = atom({ plugin: 'pins', key: 'chatChanges' } as const, 0)
 const isShowingIgnored = atom({ plugin: 'pins', key: 'isShowingIgnored' } as const, false)
 const isConfirmingClear = atom({ plugin: 'pins', key: 'isConfirmingClear' } as const, false)
 
 // Pins persist per session in $.store, so a restart or --resume brings them back.
+// /clear gives the session a new id; the session.load hook copies them to it.
 async function storeKey($: EngineInterface): Promise<string> {
   return `pins:${await $.session.id()}`
+}
+
+async function loadPins($: EngineInterface): Promise<Pin[]> {
+  const saved = ((await $.store.get(await storeKey($))) ?? []) as Pin[]
+  await update($, pins, () => saved)
+  return saved
 }
 
 async function change($: EngineInterface, fn: (list: Pin[]) => Pin[]): Promise<Pin[]> {
@@ -39,8 +48,11 @@ function openPane($: EngineInterface) {
   return $.ui.open({ id: PANE, title: 'Pins' })
 }
 
-// Reply blocks as drawn, by transcript row, so /pin can find the row it pins.
+// Reply blocks drawn in this conversation, by transcript row, so /pin can find
+// the row it pins.
 const drawn = new Map<string, string>()
+// Rows from before a /clear, which may draw once more on their way out.
+const left = new Set<string>()
 
 function rowOf(text: string): string | undefined {
   let found: string | undefined
@@ -137,6 +149,31 @@ function msgIdOf(pin: Pin): string | undefined {
   return pin.msgId ?? (pin.id.startsWith('cmd-') ? undefined : pin.id)
 }
 
+// A block of a longer message is drawn under the row's id with its last group
+// replaced by the block's number.
+const rowPart = (id: string) => id.slice(0, 24)
+
+// Which of these replies the chat still holds: /clear or a rewind takes some
+// away. A resume after a compaction draws older rows that the messages leave out,
+// and a long chat holds rows not drawn yet, so either will do.
+async function inChat($: EngineInterface, ids: string[]): Promise<Set<string>> {
+  const MOST = 4096
+  if (ids.length === 0) return new Set()
+  const answer = await $.session.messages({ last: MOST }).catch(() => [])
+  const rows = Array.isArray(answer) ? answer : []
+  const held = new Set(rows.map(r => rowPart(r.uuid ?? '')))
+  const found = new Set(ids.filter(id => drawn.has(id) || held.has(rowPart(id))))
+  if (rows.length < MOST) return found
+
+  // Older rows than one read returns: ask for each by name.
+  for (const id of ids) {
+    if (found.has(id)) continue
+    const after = await $.session.messages({ after: id }).catch(() => undefined)
+    if (Array.isArray(after)) found.add(id)
+  }
+  return found
+}
+
 async function gotoRow($: EngineInterface, msgId: string) {
   const deny = await $.ui
     .scroll({ to: { requestId: msgId }, block: 'start' })
@@ -169,11 +206,7 @@ export const register: Register = (on, options) => {
       argumentHint: '[clear [all]]',
     })
 
-    const saved = (await $.store.get(await storeKey($))) as Pin[] | undefined
-    if (saved?.length) {
-      await update($, pins, () => saved)
-      if (saved.some(p => !p.isDone)) void openPane($)
-    }
+    if ((await loadPins($)).some(p => !p.isDone)) void openPane($)
 
     hasTodos = e.isInteractive && (await isTodoSession($, String(options.todosDirectory ?? '')))
     if (hasTodos) {
@@ -183,6 +216,37 @@ export const register: Register = (on, options) => {
     }
 
     return next(e)
+  })
+
+  // A swap of the conversation empties $.state, and no session.start follows.
+  on('session.load', async ($, e, next) => {
+    const id = await $.session.id()
+    const list = await read($, pins)
+    // /clear names no session and keeps no row; /resume does the one, /branch the other.
+    const isClear = e.id === undefined && !e.messages?.some(m => m.handle !== undefined)
+    // A resume may draw its rows before next returns, so its old ones go first.
+    if (!isClear) {
+      drawn.clear()
+      left.clear()
+    }
+    const result = await next(e)
+
+    const hasNewId = (await $.session.id()) !== id
+    if (isClear && hasNewId) {
+      for (const row of drawn.keys()) left.add(row)
+      drawn.clear()
+    }
+    if (isClear || !hasNewId) {
+      if (list.length > 0) await change($, () => list)
+    } else if ((await loadPins($)).some(p => !p.isDone)) void openPane($)
+    return result
+  })
+
+  // A reply pinned while its turn ran is in the chat by now.
+  on('turn.complete', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined) await update($, chatChanges, n => n + 1)
+    return result
   })
 
   on('tool.run', { tool: 'mcp__pins__todos' }, async ($, e) => {
@@ -241,11 +305,14 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const own = await next(e)
     if (e.props.isSummary || e.props.text.trim() === '') return own
-    drawn.set(e.requestId, e.props.text.trim())
-
     const { Box, Button } = $.ui.resolve(e)
     const id = e.requestId
-    const isPinned = (await read($, pins)).some(p => p.id === id)
+    const list = await read($, pins)
+    const isPinned = list.some(p => p.id === id)
+    // Drawing may not write state, so the pane hears of the row just after.
+    if (!drawn.has(id) && !left.has(id) && list.some(p => msgIdOf(p) === id))
+      $.clock.after(0, () => void update($, chatChanges, n => n + 1))
+    if (!left.has(id)) drawn.set(id, e.props.text.trim())
     const text = e.props.text
 
     return (
@@ -274,6 +341,8 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Markdown } = $.ui.resolve(e)
     const list = await read($, pins)
+    await read($, chatChanges)
+    const here = await inChat($, list.flatMap(p => msgIdOf(p) ?? []))
     const isConfirming = await read($, isConfirmingClear)
     const isIgnoredShown = await read($, isShowingIgnored)
 
@@ -409,35 +478,38 @@ export const register: Register = (on, options) => {
     const open = list.filter(p => !p.isDone)
     const done = list.filter(p => p.isDone)
 
-    const header = (pin: Pin) => (
-      <Box flexDirection="row" gap={1}>
-        <Button
-          key={`done:${pin.id}`}
-          plain
-          label={pin.isDone ? '[x]' : '[ ]'}
-          onPress={() =>
-            void change($, l => l.map(p => (p.id === pin.id ? { ...p, isDone: !p.isDone } : p)))
-          }
-        />
-        <Text dimColor>{age(pin.pinnedAt)}</Text>
-        {msgIdOf(pin) && (
+    const header = (pin: Pin) => {
+      const msgId = msgIdOf(pin)
+      return (
+        <Box flexDirection="row" gap={1}>
           <Button
-            key={`goto:${pin.id}`}
+            key={`done:${pin.id}`}
+            plain
+            label={pin.isDone ? '[x]' : '[ ]'}
+            onPress={() =>
+              void change($, l => l.map(p => (p.id === pin.id ? { ...p, isDone: !p.isDone } : p)))
+            }
+          />
+          <Text dimColor>{age(pin.pinnedAt)}</Text>
+          {msgId !== undefined && here.has(msgId) && (
+            <Button
+              key={`goto:${pin.id}`}
+              plain
+              dimColor
+              label="goto"
+              onPress={() => void gotoRow($, msgId)}
+            />
+          )}
+          <Button
+            key={`unpin:${pin.id}`}
             plain
             dimColor
-            label="goto"
-            onPress={() => void gotoRow($, msgIdOf(pin) ?? '')}
+            label="unpin"
+            onPress={() => void change($, l => l.filter(p => p.id !== pin.id))}
           />
-        )}
-        <Button
-          key={`unpin:${pin.id}`}
-          plain
-          dimColor
-          label="unpin"
-          onPress={() => void change($, l => l.filter(p => p.id !== pin.id))}
-        />
-      </Box>
-    )
+        </Box>
+      )
+    }
 
     return (
       <Box flexDirection="column" gap={1}>

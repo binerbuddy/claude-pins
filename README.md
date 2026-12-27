@@ -28,10 +28,14 @@ claude plugin install pins --marketplace binerbuddy/claude-pins
 
 In the pane each pin shows the full reply with `[ ]` to mark it done,
 `goto` to scroll the transcript back to the original reply, and `unpin`.
+`goto` shows only while that reply is in the current chat.
 `clear all` at the top removes every pin, after a yes/no. Done pins collapse to one line under "Done (n)".
 
-Pins are kept per session: a restart or `--resume` brings them back, and the
-pane reopens while any pin is still open.
+Pins are kept per session: a restart, `--resume`, or `/resume` brings them back,
+and the pane reopens while any pin is still open. `/clear` keeps them too, without
+`goto`, as their replies are gone; the session you cleared keeps its own copy,
+which returns with its `goto`s if you resume it. Other sessions, new ones, and a
+`/branch` start with none of them.
 
 In the fullscreen layout the pane docks beside the transcript from 110
 columns; on the main screen it opens above the prompt.

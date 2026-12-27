@@ -20,6 +20,6 @@ export type TodoState = 'open' | 'done' | 'ignored'
 
 declare module 'claude-code' {
   interface PluginState {
-    pins: { pins: Pin[]; isConfirmingClear: boolean; todos: Todo[] | null; isShowingIgnored: boolean }
+    pins: { pins: Pin[]; chatChanges: number; isConfirmingClear: boolean; todos: Todo[] | null; isShowingIgnored: boolean }
   }
 }
