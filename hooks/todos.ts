@@ -1,7 +1,7 @@
 import { atom, update } from 'claude-code'
 import type { EngineInterface, PromptOrigin } from 'claude-code'
 
-import type { Todo } from '../types'
+import type { Todo, TodoState } from '../types'
 
 // To-dos live under one key of $.store, which every session of the plugin
 // shares, so they outlast /clear, a restart, and the session that added them.
@@ -17,7 +17,10 @@ export const TODO_SPEC = {
   title: 'To-dos',
   description: [
     "The user's own to-do list, drawn at the top of their Pins pane. Use it for actions only the user can take.",
-    'They tick items off there, and you get a note with their next prompt saying which, so they need not tell you.',
+    'They tick items off there, or ignore them, and you get a note with their next prompt saying which, so they need',
+    'not tell you. Ignored means set aside: they know about it and will handle it later in another place. It is not',
+    'done and not declined; do not report it as either, and do not remind them of it here. Only they can ignore or',
+    'restore a to-do.',
     '',
     'Actions: "add" (title, details), "update" (id, and the title or details to change), "complete" (id),',
     '"remove" (id), and "list" (no items; shows every to-do, its state, and its details).',
@@ -71,8 +74,25 @@ export function loadTodos($: EngineInterface) {
   return changeTodos($, list => list)
 }
 
-export function setDone($: EngineInterface, id: string, isDone: boolean) {
-  return changeTodos($, list => list.map(t => (t.id === id ? { ...t, isDone, updatedAt: Date.now() } : t)))
+export function stateOf(t: Todo): TodoState {
+  return t.isDone ? 'done' : t.isIgnored ? 'ignored' : 'open'
+}
+
+function toldStateOf(t: Todo): TodoState {
+  return t.isDoneTold ? 'done' : t.isIgnoredTold ? 'ignored' : 'open'
+}
+
+// Sets a named state rather than flipping one, so a second press changes nothing.
+export function setState($: EngineInterface, id: string, state: TodoState) {
+  return changeTodos($, list =>
+    list.some(t => t.id === id && stateOf(t) !== state)
+      ? list.map(t =>
+          t.id === id
+            ? { ...t, isDone: state === 'done', isIgnored: state === 'ignored', updatedAt: Date.now() }
+            : t,
+        )
+      : list,
+  )
 }
 
 // True in a session started in `directory`, symbolic links resolved. An empty
@@ -141,7 +161,7 @@ function apply(list: Todo[], action: string, items: Item[], now: number): Todo[]
   })
 }
 
-const row = (t: Todo) => ({ id: t.id, title: t.title, state: t.isDone ? 'done' : 'open' })
+const row = (t: Todo) => ({ id: t.id, title: t.title, state: stateOf(t) })
 
 // Runs one call of the tool. An error is a call that changed nothing.
 export async function runTodoTool(
@@ -167,11 +187,18 @@ export async function runTodoTool(
   if (typeof items === 'string') return { error: items }
 
   let missing: string[] = []
+  let ignored: string[] = []
   const { before, after } = await changeTodos($, list => {
     missing = action === 'add' ? [] : items.flatMap(i => (list.some(t => t.id === i.id) ? [] : [i.id ?? '']))
-    return missing.length > 0 ? list : apply(list, action, items, Date.now())
+    // Completing one would pass off as done what the person only set aside.
+    ignored = list
+      .filter(t => action === 'complete' && stateOf(t) === 'ignored' && items.some(i => i.id === t.id))
+      .map(t => t.id)
+    return missing.length > 0 || ignored.length > 0 ? list : apply(list, action, items, Date.now())
   })
   if (missing.length > 0) return { error: `No to-do with id ${missing.join(', ')}. Nothing was changed.` }
+  if (ignored.length > 0)
+    return { error: `The user set aside ${ignored.join(', ')}; only they can restore it. Nothing was changed.` }
 
   if (action === 'add') return { items: after.slice(before.length).map(row) }
   const touched = (t: Todo) => items.some(i => i.id === t.id)
@@ -184,13 +211,17 @@ export function isFromPerson(origin: PromptOrigin | undefined): boolean {
   return origin?.kind === 'composer' || origin?.kind === 'bridge'
 }
 
-const isUntold = (t: Todo) => t.isDone !== t.isDoneTold
+const isUntold = (t: Todo) => stateOf(t) !== toldStateOf(t)
 
-// Takes the ticks the model has not been told of, marking them told, so no
-// other prompt or session tells them again.
+// Takes the changes of state the model has not been told of, marking them told,
+// so no other prompt or session tells them again.
 export async function takeUntold($: EngineInterface): Promise<Todo[]> {
   const { before } = await changeTodos($, list =>
-    list.some(isUntold) ? list.map(t => (isUntold(t) ? { ...t, isDoneTold: t.isDone } : t)) : list,
+    list.some(isUntold)
+      ? list.map(t =>
+          isUntold(t) ? { ...t, isDoneTold: stateOf(t) === 'done', isIgnoredTold: stateOf(t) === 'ignored' } : t,
+        )
+      : list,
   )
   return before.filter(isUntold)
 }
@@ -200,19 +231,30 @@ export async function giveBack($: EngineInterface, taken: Todo[]) {
   await changeTodos($, list =>
     list.map(t => {
       const was = taken.find(o => o.id === t.id)
-      return was ? { ...t, isDoneTold: was.isDoneTold } : t
+      return was ? { ...t, isDoneTold: was.isDoneTold, isIgnoredTold: was.isIgnoredTold ?? false } : t
     }),
   )
 }
 
 export function noteOf(changed: Todo[]): string {
   const names = (list: Todo[]) => list.map(t => `${JSON.stringify(t.title)} (${t.id})`).join(', ')
-  const ticked = changed.filter(t => t.isDone)
-  const unticked = changed.filter(t => !t.isDone)
+  const now = (state: TodoState) => changed.filter(t => stateOf(t) === state)
+  const ticked = now('done')
+  const ignored = now('ignored')
+  const unticked = now('open').filter(t => toldStateOf(t) === 'done')
+  const restored = now('open').filter(t => toldStateOf(t) === 'ignored')
   return [
     'To-dos the user changed in the Pins pane since the last note.',
     ...(ticked.length > 0 ? [`Ticked as done: ${names(ticked)}.`] : []),
     ...(unticked.length > 0 ? [`Unticked, open again: ${names(unticked)}.`] : []),
+    ...(ignored.length > 0
+      ? [
+          `Set aside with the ignore button: ${names(ignored)}.`,
+          'The user knows about these and will handle them later in another place. They are not done and not declined:',
+          'do not report them as either, and do not remind the user of them here.',
+        ]
+      : []),
+    ...(restored.length > 0 ? [`Restored, no longer set aside and open again: ${names(restored)}.`] : []),
   ].join(' ')
 }
 

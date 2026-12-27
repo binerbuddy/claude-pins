@@ -223,12 +223,163 @@ test('to-dos stay in the pane after /clear empties the session state', ON, async
   expect(await (await pane($)).find({ type: 'Text', text: 'Water the ferns' })).toBeDefined()
 })
 
+const ignored = (id: string, title: string): Todo => ({ ...todo(id, title), isIgnored: true, isIgnoredTold: true })
+
+test('ignore moves a to-do to a collapsed group, and restore reopens it', ON, async ($, on) => {
+  const disk = onDisk({ ...todo('a1', 'Water the ferns'), details: 'Use the green can.' }, todo('b2', 'Buy stamps', true))
+  engine(on, disk)
+  await start($)
+  const ui = await pane($)
+  expect(await ui.find({ key: 'ignore:b2' })).toBeUndefined()
+
+  await ui.press({ key: 'ignore:a1' })
+  expect(saved(disk)[0]).toMatchObject({ isIgnored: true, isDone: false })
+  expect(await ui.find({ text: /Ignored \(1\)/ })).toBeDefined()
+  expect(await ui.find({ text: /ferns|green/ })).toBeUndefined()
+
+  await ui.press({ key: 'show-ignored' })
+  expect(await ui.find({ type: 'Text', text: 'Water the ferns' })).toBeDefined()
+  expect(await ui.find({ key: 'todo:a1' })).toBeUndefined()
+
+  await ui.press({ key: 'restore:a1' })
+  expect(saved(disk)[0]).toMatchObject({ isIgnored: false, isDone: false })
+  expect(await ui.find({ key: 'todo:a1' })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: 'green can' })).toBeDefined()
+  expect(await ui.find({ text: /Ignored/ })).toBeUndefined()
+})
+
+test('an ignore is told once, as neither done nor declined, and so is a restore', ON, async ($, on) => {
+  const seen = engine(on, onDisk(todo('a1', 'Water the ferns'), todo('b2', 'Buy stamps')))
+  await start($)
+  const ui = await pane($)
+  await ui.press({ key: 'ignore:a1' })
+  await ui.press({ key: 'todo:b2' })
+  expect(seen.contexts).toHaveLength(0)
+  await prompt($)
+  const note = seen.contexts[0]?.[0] ?? ''
+  expect(note).toContain('Ticked as done: "Buy stamps" (b2).')
+  expect(note).toContain('Set aside with the ignore button: "Water the ferns" (a1).')
+  expect(note).toContain('not done and not declined')
+  await prompt($)
+  expect(seen.contexts[1]).toEqual([])
+
+  await ui.press({ key: 'show-ignored' })
+  await ui.press({ key: 'restore:a1' })
+  await prompt($)
+  expect(seen.contexts[2]?.[0]).toContain('Restored, no longer set aside and open again: "Water the ferns" (a1).')
+  expect(seen.contexts[2]?.[0]).not.toMatch(/Unticked|not done/)
+  await prompt($)
+  expect(seen.contexts[3]).toEqual([])
+})
+
+test('an ignore taken back before the next prompt is not told', ON, async ($, on) => {
+  const seen = engine(on, onDisk(todo('a1', 'Water the ferns')))
+  await start($)
+  const ui = await pane($)
+  await ui.press({ key: 'ignore:a1' })
+  await ui.press({ key: 'show-ignored' })
+  await ui.press({ key: 'restore:a1' })
+  await prompt($)
+  expect(seen.contexts).toEqual([[]])
+})
+
+test('an ignore on a prompt that was dropped is told with the one after', ON, async ($, on) => {
+  const seen = engine(on, onDisk(todo('a1', 'Water the ferns')))
+  await start($)
+  await (await pane($)).press({ key: 'ignore:a1' })
+  seen.isDropping = true
+  await prompt($)
+  seen.isDropping = false
+  await prompt($)
+  expect(seen.contexts).toHaveLength(1)
+  expect(seen.contexts[0]?.[0]).toContain('ignore button: "Water the ferns"')
+})
+
+test('a done to-do reopened and then ignored is told only as ignored', ON, async ($, on) => {
+  const disk = onDisk(todo('a1', 'Water the ferns', true))
+  const seen = engine(on, disk)
+  await start($)
+  const ui = await pane($)
+  await ui.press({ key: 'todo:a1' })
+  await ui.press({ key: 'ignore:a1' })
+  expect(saved(disk)[0]).toMatchObject({ isDone: false, isIgnored: true })
+  await prompt($)
+  expect(seen.contexts[0]?.[0]).toContain('ignore button: "Water the ferns"')
+  expect(seen.contexts[0]?.[0]).not.toMatch(/Unticked|Ticked/)
+})
+
+test('a quick double press of ignore or restore counts once', ON, async ($, on) => {
+  const disk = onDisk(todo('a1', 'Water the ferns'), todo('b2', 'Buy stamps'))
+  const seen = engine(on, disk)
+  await start($)
+  const ui = await pane($)
+  const twice = (key: string) => Promise.allSettled([ui.press({ key }), ui.press({ key })])
+
+  await twice('ignore:a1')
+  expect(saved(disk).map(t => t.isIgnored ?? false)).toEqual([true, false])
+  await ui.press({ key: 'show-ignored' })
+  await twice('restore:a1')
+  expect(saved(disk).map(t => t.isIgnored ?? false)).toEqual([false, false])
+  await prompt($)
+  expect(seen.contexts).toEqual([[]])
+})
+
+test('the tool lists, updates, and removes ignored to-dos, but cannot ignore, reopen, or complete one', ON, async ($, on) => {
+  const disk = onDisk(ignored('a1', 'Water the ferns'), todo('b2', 'Buy stamps'))
+  engine(on, disk)
+  await start($)
+  const states = async () => {
+    const { result } = await call($, 'list')
+    return JSON.parse(String(result)).items.map((t: { state: string }) => t.state)
+  }
+  expect(await states()).toEqual(['ignored', 'open'])
+
+  await call($, 'update', [{ id: 'a1', title: 'Water the moss', state: 'open', isIgnored: false }])
+  await call($, 'update', [{ id: 'b2', title: 'Buy ink', state: 'ignored', isIgnored: true }])
+  expect(saved(disk).map(t => t.title)).toEqual(['Water the moss', 'Buy ink'])
+  expect(await states()).toEqual(['ignored', 'open'])
+
+  const before = saved(disk)
+  for (const [action, id] of [['ignore', 'b2'], ['restore', 'a1'], ['complete', 'a1']] as const) {
+    const answer = await call($, action, [{ id }])
+    expect(answer.isError ?? answer.deny !== undefined, action).toBe(true)
+  }
+  expect(saved(disk)).toEqual(before)
+
+  await call($, 'remove', [{ id: 'a1' }])
+  expect(saved(disk).map(t => t.id)).toEqual(['b2'])
+})
+
+test('ignored to-dos alone do not open the pane on start', ON, async ($, on) => {
+  const seen = engine(on, onDisk(ignored('a1', 'Water the ferns')))
+  await start($)
+  expect(seen.opens).toEqual([])
+  await prompt($)
+  expect(seen.contexts).toEqual([[]])
+})
+
+// todo() writes what 0.5.0 saved, with neither ignored field.
+test('to-dos saved before ignoring existed load unchanged', ON, async ($, on) => {
+  const old = [todo('a1', 'Water the ferns'), todo('b2', 'Buy stamps', true), { ...todo('c3', 'Mop'), isDone: true }]
+  const disk = onDisk(...old)
+  const seen = engine(on, disk)
+  await start($)
+  expect(saved(disk)).toEqual(old)
+  const { result } = await call($, 'list')
+  expect(JSON.parse(String(result)).items.map((t: { state: string }) => t.state)).toEqual(['open', 'done', 'done'])
+  await prompt($)
+  expect(seen.contexts[0]?.[0]).toMatch(/Ticked as done: "Mop" \(c3\)\.$/)
+  await (await pane($)).press({ key: 'ignore:a1' })
+  expect(saved(disk)).toHaveLength(3)
+  expect(saved(disk)[0]).toMatchObject({ ...old[0], isIgnored: true, updatedAt: expect.any(Number) })
+})
+
 test('/pins clear all leaves to-dos alone', ON, async ($, on) => {
-  const disk = onDisk(todo('a1', 'Water the ferns'), todo('b2', 'Buy stamps', true))
+  const disk = onDisk(todo('a1', 'Water the ferns'), todo('b2', 'Buy stamps', true), ignored('c3', 'Mop'))
   engine(on, disk)
   await start($)
   for (const args of ['clear', 'clear all']) await $.command.run({ command: 'pins', args } as never)
-  expect(saved(disk)).toHaveLength(2)
+  expect(saved(disk)).toHaveLength(3)
 })
 
 for (const directory of ['~/helper', '/link/helper/'])

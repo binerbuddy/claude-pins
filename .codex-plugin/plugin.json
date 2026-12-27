@@ -1,6 +1,6 @@
 {
   "name": "pins",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Pin Codex replies in a herdr split so open questions don't get buried",
   "author": { "name": "binerbuddy", "url": "https://github.com/binerbuddy" },
   "homepage": "https://github.com/binerbuddy/claude-pins",

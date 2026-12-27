@@ -11,7 +11,8 @@ import {
   noteOf,
   parts,
   runTodoTool,
-  setDone,
+  setState,
+  stateOf,
   storedTodos,
   takeUntold,
 } from './todos'
@@ -19,6 +20,7 @@ import {
 const PANE = 'pins'
 const pins = atom({ plugin: 'pins', key: 'pins' } as const, [] as Pin[])
 const todos = atom({ plugin: 'pins', key: 'todos' } as const, null as Todo[] | null)
+const isShowingIgnored = atom({ plugin: 'pins', key: 'isShowingIgnored' } as const, false)
 const isConfirmingClear = atom({ plugin: 'pins', key: 'isConfirmingClear' } as const, false)
 
 // Pins persist per session in $.store, so a restart or --resume brings them back.
@@ -177,7 +179,7 @@ export const register: Register = (on, options) => {
     if (hasTodos) {
       await $.tool.register(TODO_SPEC)
       const { after } = await loadTodos($)
-      if (after.some(t => !t.isDone)) void openPane($)
+      if (after.some(t => stateOf(t) === 'open')) void openPane($)
     }
 
     return next(e)
@@ -193,7 +195,7 @@ export const register: Register = (on, options) => {
     return { result: JSON.stringify(done) }
   })
 
-  // Tells the model what was ticked, beside the person's next prompt.
+  // Tells the model what was ticked or ignored, beside the person's next prompt.
   on('prompt.submit', async ($, e, next) => {
     if (!hasTodos || e.isMeta || !isFromPerson(e.origin)) return next(e)
     const changed = await takeUntold($).catch(() => [])
@@ -273,6 +275,7 @@ export const register: Register = (on, options) => {
     const { Box, Text, Button, Markdown } = $.ui.resolve(e)
     const list = await read($, pins)
     const isConfirming = await read($, isConfirmingClear)
+    const isIgnoredShown = await read($, isShowingIgnored)
 
     const GAP = 2
     const table = (head: string[], rows: string[][], indent: number) => {
@@ -310,11 +313,33 @@ export const register: Register = (on, options) => {
           key={`todo:${todo.id}`}
           plain
           label={todo.isDone ? '[x]' : '[ ]'}
-          onPress={() => void setDone($, todo.id, !todo.isDone)}
+          onPress={() => void setState($, todo.id, todo.isDone ? 'open' : 'done')}
         />
+        {!todo.isDone && (
+          <Button
+            key={`ignore:${todo.id}`}
+            plain
+            dimColor
+            label="ignore"
+            onPress={() => void setState($, todo.id, 'ignored')}
+          />
+        )}
         <Text bold={!todo.isDone} dimColor={todo.isDone}>
           {todo.title}
         </Text>
+      </Box>
+    )
+
+    const ignoredRow = (todo: Todo) => (
+      <Box flexDirection="row" gap={1}>
+        <Button
+          key={`restore:${todo.id}`}
+          plain
+          dimColor
+          label="restore"
+          onPress={() => void setState($, todo.id, 'open')}
+        />
+        <Text dimColor>{todo.title}</Text>
       </Box>
     )
 
@@ -341,14 +366,15 @@ export const register: Register = (on, options) => {
     )
 
     const todoSection = (all: Todo[]) => {
-      const doneTodos = all.filter(t => t.isDone)
+      const doneTodos = all.filter(t => stateOf(t) === 'done')
+      const ignoredTodos = all.filter(t => stateOf(t) === 'ignored')
       return (
         <Box flexDirection="column" gap={1}>
           <Text bold underline>
             {todosTitle}
           </Text>
           {all
-            .filter(t => !t.isDone)
+            .filter(t => stateOf(t) === 'open')
             .map(t => (
               <Box flexDirection="column">
                 {tick(t)}
@@ -359,6 +385,21 @@ export const register: Register = (on, options) => {
             <Box flexDirection="column">
               <Text dimColor>Done ({doneTodos.length})</Text>
               {doneTodos.map(tick)}
+            </Box>
+          )}
+          {ignoredTodos.length > 0 && (
+            <Box flexDirection="column">
+              <Box flexDirection="row" gap={1}>
+                <Text dimColor>Ignored ({ignoredTodos.length})</Text>
+                <Button
+                  key="show-ignored"
+                  plain
+                  dimColor
+                  label={isIgnoredShown ? 'hide' : 'show'}
+                  onPress={() => void update($, isShowingIgnored, () => !isIgnoredShown)}
+                />
+              </Box>
+              {isIgnoredShown && ignoredTodos.map(ignoredRow)}
             </Box>
           )}
         </Box>

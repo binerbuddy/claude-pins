@@ -44,8 +44,13 @@ a tool to put to-dos that need you at the top of the Pins pane, above the pins.
 - Each to-do has a title and, indented below it, details in Markdown. `copy`
   over a code block copies it exactly.
 - `[ ]` marks a to-do done and collapses it under "Done (n)"; `[x]` reopens it.
-- Ticks reach the agent as a short note with your next prompt, once each. A tick
-  never starts a turn.
+- `ignore` sets a to-do aside, for one you will handle later in another place. It
+  moves to a dim "Ignored (n)" group, collapsed until you press `show`;
+  `restore` there reopens it. Only you can ignore or restore a to-do. Ignored
+  ones alone don't open the pane.
+- Ticks and ignores reach the agent as a short note with your next prompt, once
+  each. It is told that an ignored to-do is neither done nor declined, and not
+  to remind you of it. Neither starts a turn.
 - To-dos are kept across `/clear`, restarts, and new sessions in that directory.
   `/pins clear` and `/pins clear all` leave them alone; the agent removes them.
 - Other sessions, subdirectories, and headless (`-p`) runs get no tool, section,
